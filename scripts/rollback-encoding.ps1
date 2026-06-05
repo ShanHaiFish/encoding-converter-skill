@@ -3,7 +3,7 @@
 
 param(
     [string]$ProjectRoot = (Get-Location).Path,
-    [string[]]$FileFilter = @('*.c', '*.h'),
+    [string[]]$FileFilter = @('*.c', '*.h', '*.cpp', '*.hpp', '*.cc', '*.cxx', '*.hh', '*.hxx', '*.s', '*.S', '*.asm', '*.inc'),
     [switch]$WhatIf
 )
 

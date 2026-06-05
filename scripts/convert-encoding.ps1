@@ -6,10 +6,18 @@ param(
     [string]$SourceEncoding = "GB2312",
     [ValidateSet("UTF-8-BOM")]
     [string]$TargetEncoding = "UTF-8-BOM",
+    [ValidateSet("Auto", "Tracked", "Filesystem")]
+    [string]$ScanMode = "Auto",
     [string[]]$IncludeDirs = @(),
     [string[]]$ExcludeFiles = @(),
-    [string[]]$ExcludeDirs = @('Objects', 'Bin', 'Libraries'),
-    [string[]]$FileFilter = @('*.c', '*.h'),
+    [string[]]$ExcludeDirs = @(
+        '.git', '.hg', '.svn',
+        'node_modules', '.venv', 'venv',
+        'dist', 'build', 'out', 'target',
+        'bin', 'obj', 'Objects', 'Bin',
+        'Debug', 'Release'
+    ),
+    [string[]]$FileFilter = @('*.c', '*.h', '*.cpp', '*.hpp', '*.cc', '*.cxx', '*.hh', '*.hxx', '*.s', '*.S', '*.asm', '*.inc'),
     [switch]$WhatIf
 )
 
@@ -35,6 +43,7 @@ $rootFullPath = [System.IO.Path]::GetFullPath($ProjectRoot).TrimEnd('\', '/')
 $converted = 0
 $skipped = 0
 $errors = @()
+$effectiveScanMode = $ScanMode
 
 function Test-HasUtf8Bom {
     param([byte[]]$Bytes)
@@ -69,6 +78,11 @@ function Test-IsAscii {
     return $true
 }
 
+function Test-IsGitWorkTree {
+    $insideWorkTree = git -C $ProjectRoot rev-parse --is-inside-work-tree 2>$null
+    return $LASTEXITCODE -eq 0 -and $insideWorkTree -eq "true"
+}
+
 function Get-RelativePath {
     param([string]$Path)
     $fullPath = [System.IO.Path]::GetFullPath($Path)
@@ -79,11 +93,41 @@ function Get-RelativePath {
     return $fullPath
 }
 
-function Test-InExcludeDir {
+function Test-InDirList {
     param([string]$RelativePath, [string[]]$Dirs)
+    if ($Dirs.Count -eq 0) {
+        return $false
+    }
     $parts = $RelativePath -split '[\\/]'
     foreach ($dir in $Dirs) {
         if ($parts -contains $dir) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-InIncludeDir {
+    param([string]$RelativePath, [string[]]$Dirs)
+    if ($Dirs.Count -eq 0) {
+        return $true
+    }
+    $normalizedRelative = ($RelativePath -replace '/', '\')
+    foreach ($dir in $Dirs) {
+        $normalizedDir = ($dir -replace '/', '\').TrimEnd('\')
+        if ($normalizedRelative.Equals($normalizedDir, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $normalizedRelative.StartsWith($normalizedDir + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-MatchesFileFilter {
+    param([string]$RelativePath, [string[]]$Filters)
+    $leafName = [System.IO.Path]::GetFileName($RelativePath)
+    foreach ($filter in $Filters) {
+        if ($leafName -like $filter -or $RelativePath -like $filter) {
             return $true
         }
     }
@@ -141,34 +185,81 @@ function Write-Utf8BomFile {
     }
 }
 
-function Get-CandidateFiles {
-    $paths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+function Add-CandidatePath {
+    param(
+        [System.Collections.Generic.HashSet[string]]$Paths,
+        [string]$FullPath
+    )
+    if (-not (Test-Path -LiteralPath $FullPath -PathType Leaf)) {
+        return
+    }
+    $relativePath = Get-RelativePath -Path $FullPath
+    if (-not (Test-InIncludeDir -RelativePath $relativePath -Dirs $IncludeDirs)) {
+        return
+    }
+    if (Test-InDirList -RelativePath $relativePath -Dirs $ExcludeDirs) {
+        return
+    }
+    if (-not (Test-MatchesFileFilter -RelativePath $relativePath -Filters $FileFilter)) {
+        return
+    }
+    [void]$Paths.Add($FullPath)
+}
 
+function Get-TrackedCandidateFiles {
+    $paths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    git -C $ProjectRoot ls-files | ForEach-Object {
+        if ($_ -ne "") {
+            Add-CandidatePath -Paths $paths -FullPath (Join-Path $ProjectRoot $_)
+        }
+    }
+    return $paths | Sort-Object
+}
+
+function Get-FilesystemCandidateFiles {
+    $paths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $roots = @($ProjectRoot)
     if ($IncludeDirs.Count -gt 0) {
+        $roots = @()
         foreach ($dir in $IncludeDirs) {
             $fullDir = Join-Path $ProjectRoot $dir
-            if (-not (Test-Path -LiteralPath $fullDir -PathType Container)) {
+            if (Test-Path -LiteralPath $fullDir -PathType Container) {
+                $roots += $fullDir
+            } else {
                 Write-Host "WARNING: Directory not found: $dir" -ForegroundColor Yellow
-                continue
-            }
-            foreach ($filter in $FileFilter) {
-                Get-ChildItem -LiteralPath $fullDir -Filter $filter -Recurse -File | ForEach-Object {
-                    [void]$paths.Add($_.FullName)
-                }
-            }
-        }
-    } else {
-        foreach ($filter in $FileFilter) {
-            Get-ChildItem -LiteralPath $ProjectRoot -Filter $filter -Recurse -File | ForEach-Object {
-                $relativePath = Get-RelativePath -Path $_.FullName
-                if (-not (Test-InExcludeDir -RelativePath $relativePath -Dirs $ExcludeDirs)) {
-                    [void]$paths.Add($_.FullName)
-                }
             }
         }
     }
 
+    foreach ($root in $roots) {
+        foreach ($filter in $FileFilter) {
+            Get-ChildItem -LiteralPath $root -Filter $filter -Recurse -File | ForEach-Object {
+                Add-CandidatePath -Paths $paths -FullPath $_.FullName
+            }
+        }
+    }
     return $paths | Sort-Object
+}
+
+function Get-CandidateFiles {
+    $gitAvailable = Test-IsGitWorkTree
+    if ($ScanMode -eq "Tracked" -and -not $gitAvailable) {
+        Write-Error "-ScanMode Tracked requires a git worktree."
+        exit 2
+    }
+
+    if ($ScanMode -eq "Auto") {
+        if ($gitAvailable) {
+            $script:effectiveScanMode = "Tracked"
+        } else {
+            $script:effectiveScanMode = "Filesystem"
+        }
+    }
+
+    if ($script:effectiveScanMode -eq "Tracked") {
+        return Get-TrackedCandidateFiles
+    }
+    return Get-FilesystemCandidateFiles
 }
 
 function Convert-File {
@@ -226,17 +317,21 @@ function Convert-File {
     }
 }
 
+$candidateFiles = @(Get-CandidateFiles)
+
 Write-Host "=== Encoding Converter ===" -ForegroundColor White
 Write-Host "Project Root: $ProjectRoot"
 Write-Host "Source Encoding: $SourceEncoding"
 Write-Host "Target Encoding: $TargetEncoding"
+Write-Host "Scan Mode: $effectiveScanMode"
 Write-Host "Include Dirs: $($IncludeDirs -join ', ')"
 Write-Host "Exclude Dirs: $($ExcludeDirs -join ', ')"
 Write-Host "Exclude Files: $($ExcludeFiles -join ', ')"
 Write-Host "File Filter: $($FileFilter -join ', ')"
+Write-Host "Candidate Files: $($candidateFiles.Count)"
 Write-Host ""
 
-Get-CandidateFiles | ForEach-Object {
+$candidateFiles | ForEach-Object {
     Convert-File -FilePath $_
 }
 

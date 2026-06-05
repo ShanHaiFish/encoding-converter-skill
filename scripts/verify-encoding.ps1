@@ -3,12 +3,22 @@
 
 param(
     [string]$ProjectRoot = (Get-Location).Path,
-    [string[]]$ExcludeDirs = @('Objects', 'Bin', 'Libraries'),
-    [string[]]$FileFilter = @('*.c', '*.h')
+    [ValidateSet("Auto", "Tracked", "Filesystem")]
+    [string]$ScanMode = "Auto",
+    [string[]]$IncludeDirs = @(),
+    [string[]]$ExcludeDirs = @(
+        '.git', '.hg', '.svn',
+        'node_modules', '.venv', 'venv',
+        'dist', 'build', 'out', 'target',
+        'bin', 'obj', 'Objects', 'Bin',
+        'Debug', 'Release'
+    ),
+    [string[]]$FileFilter = @('*.c', '*.h', '*.cpp', '*.hpp', '*.cc', '*.cxx', '*.hh', '*.hxx', '*.s', '*.S', '*.asm', '*.inc')
 )
 
 $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
 $rootFullPath = [System.IO.Path]::GetFullPath($ProjectRoot).TrimEnd('\', '/')
+$effectiveScanMode = $ScanMode
 
 $utf8BomFiles = @()
 $utf8NoBomChineseFiles = @()
@@ -49,6 +59,11 @@ function Test-IsAscii {
     return $true
 }
 
+function Test-IsGitWorkTree {
+    $insideWorkTree = git -C $ProjectRoot rev-parse --is-inside-work-tree 2>$null
+    return $LASTEXITCODE -eq 0 -and $insideWorkTree -eq "true"
+}
+
 function Get-RelativePath {
     param([string]$Path)
     $fullPath = [System.IO.Path]::GetFullPath($Path)
@@ -59,11 +74,41 @@ function Get-RelativePath {
     return $fullPath
 }
 
-function Test-InExcludeDir {
+function Test-InDirList {
     param([string]$RelativePath, [string[]]$Dirs)
+    if ($Dirs.Count -eq 0) {
+        return $false
+    }
     $parts = $RelativePath -split '[\\/]'
     foreach ($dir in $Dirs) {
         if ($parts -contains $dir) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-InIncludeDir {
+    param([string]$RelativePath, [string[]]$Dirs)
+    if ($Dirs.Count -eq 0) {
+        return $true
+    }
+    $normalizedRelative = ($RelativePath -replace '/', '\')
+    foreach ($dir in $Dirs) {
+        $normalizedDir = ($dir -replace '/', '\').TrimEnd('\')
+        if ($normalizedRelative.Equals($normalizedDir, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $normalizedRelative.StartsWith($normalizedDir + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-MatchesFileFilter {
+    param([string]$RelativePath, [string[]]$Filters)
+    $leafName = [System.IO.Path]::GetFileName($RelativePath)
+    foreach ($filter in $Filters) {
+        if ($leafName -like $filter -or $RelativePath -like $filter) {
             return $true
         }
     }
@@ -95,17 +140,86 @@ function Get-EncodingState {
     }
 }
 
-$allFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($filter in $FileFilter) {
-    Get-ChildItem -LiteralPath $ProjectRoot -Filter $filter -Recurse -File | ForEach-Object {
-        $relativePath = Get-RelativePath -Path $_.FullName
-        if (-not (Test-InExcludeDir -RelativePath $relativePath -Dirs $ExcludeDirs)) {
-            [void]$allFiles.Add($_.FullName)
-        }
+function Add-CandidatePath {
+    param(
+        [System.Collections.Generic.HashSet[string]]$Paths,
+        [string]$FullPath
+    )
+    if (-not (Test-Path -LiteralPath $FullPath -PathType Leaf)) {
+        return
     }
+    $relativePath = Get-RelativePath -Path $FullPath
+    if (-not (Test-InIncludeDir -RelativePath $relativePath -Dirs $IncludeDirs)) {
+        return
+    }
+    if (Test-InDirList -RelativePath $relativePath -Dirs $ExcludeDirs) {
+        return
+    }
+    if (-not (Test-MatchesFileFilter -RelativePath $relativePath -Filters $FileFilter)) {
+        return
+    }
+    [void]$Paths.Add($FullPath)
 }
 
-foreach ($filePath in ($allFiles | Sort-Object)) {
+function Get-TrackedCandidateFiles {
+    $paths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    git -C $ProjectRoot ls-files | ForEach-Object {
+        if ($_ -ne "") {
+            Add-CandidatePath -Paths $paths -FullPath (Join-Path $ProjectRoot $_)
+        }
+    }
+    return $paths | Sort-Object
+}
+
+function Get-FilesystemCandidateFiles {
+    $paths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $roots = @($ProjectRoot)
+    if ($IncludeDirs.Count -gt 0) {
+        $roots = @()
+        foreach ($dir in $IncludeDirs) {
+            $fullDir = Join-Path $ProjectRoot $dir
+            if (Test-Path -LiteralPath $fullDir -PathType Container) {
+                $roots += $fullDir
+            } else {
+                Write-Host "WARNING: Directory not found: $dir" -ForegroundColor Yellow
+            }
+        }
+    }
+
+    foreach ($root in $roots) {
+        foreach ($filter in $FileFilter) {
+            Get-ChildItem -LiteralPath $root -Filter $filter -Recurse -File | ForEach-Object {
+                Add-CandidatePath -Paths $paths -FullPath $_.FullName
+            }
+        }
+    }
+    return $paths | Sort-Object
+}
+
+function Get-CandidateFiles {
+    $gitAvailable = Test-IsGitWorkTree
+    if ($ScanMode -eq "Tracked" -and -not $gitAvailable) {
+        Write-Error "-ScanMode Tracked requires a git worktree."
+        exit 2
+    }
+
+    if ($ScanMode -eq "Auto") {
+        if ($gitAvailable) {
+            $script:effectiveScanMode = "Tracked"
+        } else {
+            $script:effectiveScanMode = "Filesystem"
+        }
+    }
+
+    if ($script:effectiveScanMode -eq "Tracked") {
+        return Get-TrackedCandidateFiles
+    }
+    return Get-FilesystemCandidateFiles
+}
+
+$candidateFiles = @(Get-CandidateFiles)
+
+foreach ($filePath in $candidateFiles) {
     $bytes = [System.IO.File]::ReadAllBytes($filePath)
     $relativePath = Get-RelativePath -Path $filePath
 
@@ -119,6 +233,9 @@ foreach ($filePath in ($allFiles | Sort-Object)) {
 }
 
 Write-Host "=== Encoding Status ===" -ForegroundColor White
+Write-Host "Project Root: $ProjectRoot"
+Write-Host "Scan Mode: $effectiveScanMode"
+Write-Host "Candidate Files: $($candidateFiles.Count)"
 Write-Host "UTF-8 BOM: $($utf8BomFiles.Count)" -ForegroundColor Green
 Write-Host "UTF-8 no BOM (Chinese): $($utf8NoBomChineseFiles.Count)" -ForegroundColor Yellow
 Write-Host "Source Encoding (Chinese candidates): $($sourceEncFiles.Count)" -ForegroundColor Red
