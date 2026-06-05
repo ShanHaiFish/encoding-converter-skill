@@ -1,232 +1,114 @@
 ---
 name: encoding-converter
-description: "Convert source file encoding (GB2312 to UTF-8 with BOM, etc.) for projects with Chinese comments. Use when user asks to convert file encoding, fix garbled Chinese text, or migrate legacy ANSI/GB2312 projects to UTF-8."
+description: "Convert legacy Chinese source files from GB2312/GBK-style encodings to UTF-8 with BOM. Use when Codex needs to migrate C/C++ or embedded source comments, verify project encoding status, add BOM to UTF-8 Chinese files, or roll back tracked encoding-conversion changes."
 ---
 
-# Encoding Converter Skill
+# Encoding Converter
 
-Convert source file encoding for projects with Chinese comments, particularly from GB2312 to UTF-8 with BOM.
-
-## When to use
-
-- User asks to convert project files from GB2312/ANSI to UTF-8 with BOM
-- User reports garbled Chinese comments in source files
-- User wants to improve AI Agent compatibility for reading/writing files
-- User needs to unify project encoding for modern toolchain compatibility
-
-## Features
-
-- **Smart detection**: Only converts files containing Chinese characters (skips pure ASCII)
-- **Exclusion support**: Configurable file/directory exclusion list
-- **BOM handling**: Properly adds UTF-8 BOM (EF BB BF) header
-- **Verification**: Built-in verification script to confirm conversion results
-- **Rollback support**: Git-based rollback capability
-
-## Quick Start
-
-### 1. Copy scripts to project
-
-```powershell
-# Copy scripts to your project root
-Copy-Item "$CODEX_HOME\skills\.system\encoding-converter\scripts\*.ps1" -Destination "YourProjectRoot"
-```
-
-### 2. Preview conversion (WhatIf mode)
-
-```powershell
-.\convert-encoding.ps1 -WhatIf
-```
-
-### 3. Execute conversion
-
-```powershell
-.\convert-encoding.ps1
-```
-
-### 4. Verify results
-
-```powershell
-.\verify-encoding.ps1
-```
-
-### 5. Rollback if needed
-
-```powershell
-.\rollback-encoding.ps1
-```
-
-## Script Parameters
-
-### convert-encoding.ps1
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `-ProjectRoot` | String | Current directory | Project root path |
-| `-SourceEncoding` | String | "GB2312" | Source file encoding |
-| `-TargetEncoding` | String | "UTF-8-BOM" | Target encoding |
-| `-IncludeDirs` | String[] | @('src', 'FOC', 'DX8', 'FreeModbus', 'SEGGER') | Directories to process |
-| `-ExcludeFiles` | String[] | @('stm32f10x_it.c', 'stm32f10x_it.h') | Files to exclude |
-| `-ExcludeDirs` | String[] | @('Objects', 'Bin', 'Libraries') | Directories to exclude |
-| `-FileFilter` | String[] | @('*.c', '*.h') | File patterns to process |
-| `-WhatIf` | Switch | False | Preview mode (no changes) |
-
-### verify-encoding.ps1
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `-ProjectRoot` | String | Current directory | Project root path |
-| `-ExcludeDirs` | String[] | @('Objects', 'Bin') | Directories to exclude |
-
-### rollback-encoding.ps1
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `-ProjectRoot` | String | Current directory | Project root path |
-
-## Examples
-
-### Example 1: Basic GB2312 to UTF-8 BOM conversion
-
-```powershell
-# Navigate to project root
-cd "C:\MyProject"
-
-# Preview
-.\convert-encoding.ps1 -WhatIf
-
-# Convert
-.\convert-encoding.ps1
-
-# Verify
-.\verify-encoding.ps1
-```
-
-### Example 2: Custom directory and exclusion list
-
-```powershell
-.\convert-encoding.ps1 `
-    -ProjectRoot "C:\MyProject" `
-    -IncludeDirs @('src', 'app', 'lib') `
-    -ExcludeFiles @('config.h', 'version.c') `
-    -ExcludeDirs @('vendor', 'third_party', 'build')
-```
-
-### Example 3: Convert from other encoding (e.g., GBK)
-
-```powershell
-.\convert-encoding.ps1 -SourceEncoding "GBK"
-```
+Use this skill to migrate source files with Chinese comments to UTF-8 with BOM while avoiding accidental double-conversion of files that are already UTF-8.
 
 ## Workflow
 
-1. **Backup**: Always commit current state before conversion
-2. **Preview**: Run with `-WhatIf` to see which files will be converted
-3. **Convert**: Execute conversion
-4. **Verify**: Run verification script to confirm results
-5. **Spot check**: Open 2-3 converted files to verify Chinese displays correctly
-6. **Build test**: Compile project to ensure no build errors
-7. **Commit**: Commit converted files with descriptive message
+1. Check repository status before changing files:
 
-## Detection Logic
+   ```powershell
+   git status --short --branch
+   ```
 
-The script uses byte-level detection to identify Chinese characters:
+2. If the project is not already under git, initialize it and commit a baseline before conversion.
 
-- **GB2312 range**: First byte 0xB0-0xF7, second byte 0xA1-0xFE
-- **GBK extended range**: First byte 0x81-0xFE, second byte 0x40-0xFE
+3. Preview the conversion:
 
-Files are skipped if:
-- Already have UTF-8 BOM (EF BB BF)
-- Contain no Chinese characters (pure ASCII)
-- Match exclusion list
+   ```powershell
+   .\scripts\convert-encoding.ps1 -ProjectRoot "C:\Path\To\Project" -WhatIf
+   ```
 
-## BOM Handling
+4. Convert files:
 
-UTF-8 BOM (Byte Order Mark) consists of 3 bytes: `EF BB BF`
+   ```powershell
+   .\scripts\convert-encoding.ps1 -ProjectRoot "C:\Path\To\Project"
+   ```
 
-- Added at the beginning of each converted file
-- Ensures editors and tools correctly identify UTF-8 encoding
-- Required for Keil MDK-ARM to display Chinese correctly
+5. Verify the result:
 
-## Git Integration
+   ```powershell
+   .\scripts\verify-encoding.ps1 -ProjectRoot "C:\Path\To\Project"
+   ```
 
-### Recommended commit message
+6. Spot-check converted files and run the project build.
 
-```
-refactor: Convert project encoding from GB2312 to UTF-8 with BOM
+7. Commit the encoding migration separately from semantic code changes.
 
-- Converted files: [count]
-- Skipped files: [count] (ASCII/excluded)
-- Scope: src/, FOC/, DX8/, etc.
+## Script Usage
 
-Reasons:
-- Improve AI Agent read/write efficiency
-- Unify encoding standards
-- Modern toolchain compatibility
-```
+Run the scripts from this skill folder, or copy `scripts/*.ps1` into the target project if that is more convenient.
 
-### Rollback
-
-If issues occur after conversion:
+If the skill is installed under `$CODEX_HOME\skills\encoding-converter`, scripts are available at:
 
 ```powershell
-# Option 1: Git rollback (recommended)
-.\rollback-encoding.ps1
-
-# Option 2: Manual rollback
-git checkout -- "*.c" "*.h"
+$skillScripts = "$env:CODEX_HOME\skills\encoding-converter\scripts"
+if (-not $env:CODEX_HOME) {
+    $skillScripts = "$env:USERPROFILE\.codex\skills\encoding-converter\scripts"
+}
+& "$skillScripts\convert-encoding.ps1" -ProjectRoot "C:\Path\To\Project" -WhatIf
 ```
 
-## Troubleshooting
+## convert-encoding.ps1
 
-### Issue: Chinese still garbled after conversion
+Defaults:
 
-**Solution**: 
-1. Verify BOM exists: Check first 3 bytes are `EF BB BF`
-2. Check editor encoding: Ensure editor uses UTF-8 (not ANSI)
-3. Re-open file: Close and reopen in editor
+| Parameter | Default | Notes |
+| --- | --- | --- |
+| `-ProjectRoot` | current directory | Target project root. |
+| `-SourceEncoding` | `GB2312` | Use `GBK` when the project is known to use GBK. |
+| `-TargetEncoding` | `UTF-8-BOM` | Currently the only supported target. |
+| `-IncludeDirs` | empty | Empty means scan the whole project except excluded dirs. |
+| `-ExcludeFiles` | empty | Accepts either relative paths or leaf filenames. |
+| `-ExcludeDirs` | `Objects`, `Bin`, `Libraries` | Avoid generated output and vendor code by default. |
+| `-FileFilter` | `*.c`, `*.h` | Add `*.cpp`, `*.hpp`, or other text sources when needed. |
+| `-WhatIf` | off | Preview only; no writes. |
 
-### Issue: Keil build fails after conversion
+Behavior:
 
-**Solution**:
-1. Check Keil encoding settings: `Edit → Configuration → Editor → Encoding`
-2. Set to "UTF-8" or "UTF-8 with BOM"
-3. Clean and rebuild project
+- Skip files that already have UTF-8 BOM.
+- Skip pure ASCII files.
+- Add BOM to UTF-8 Chinese files that do not already have BOM.
+- Convert non-UTF-8 files that match legacy Chinese byte ranges with `-SourceEncoding`.
+- Skip unknown non-UTF-8 files instead of guessing.
+- Return exit code `1` only when conversion errors occur.
 
-### Issue: Script execution policy error
+## verify-encoding.ps1
 
-**Solution**:
+Use this after conversion and in CI-style checks.
+
 ```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\scripts\verify-encoding.ps1 -ProjectRoot "C:\Path\To\Project"
 ```
 
-## Best Practices
+It reports:
 
-1. **Always backup**: Commit before conversion
-2. **Preview first**: Use `-WhatIf` to verify scope
-3. **Verify after**: Run verification script
-4. **Spot check**: Manually verify 2-3 files
-5. **Build test**: Compile to ensure no errors
-6. **Document**: Update AGENTS.md with new encoding info
+- UTF-8 BOM files.
+- UTF-8 Chinese files missing BOM.
+- remaining source-encoding Chinese candidates.
+- ASCII files.
+- other/unknown files.
 
-## Limitations
+It exits with code `1` when any Chinese file still needs conversion or BOM insertion.
 
-- **Windows only**: Scripts use PowerShell
-- **GB2312/GBK focus**: Optimized for Chinese character detection
-- **File types**: Default to .c/.h files (configurable)
-- **Large files**: May be slow for very large files (>10MB)
+## rollback-encoding.ps1
 
-## Future Enhancements
+Use this only when the conversion result should be discarded.
 
-- Support for more source encodings (Big5, Shift-JIS, etc.)
-- GUI interface for non-technical users
-- Batch processing for multiple projects
-- Integration with CI/CD pipeline
+```powershell
+.\scripts\rollback-encoding.ps1 -ProjectRoot "C:\Path\To\Project" -WhatIf
+.\scripts\rollback-encoding.ps1 -ProjectRoot "C:\Path\To\Project"
+```
 
-## License
+The rollback script reverts tracked changes matching `-FileFilter` from `HEAD` using git. It does not delete untracked files.
 
-MIT License - Free to use and modify
+## Safety Rules
 
-## Credits
-
-Created for AZC48V100A-CLK-YX project encoding migration.
-Adapted for general use in embedded systems projects with Chinese comments.
+- Do not hand-repair already-garbled Chinese text unless the original encoding can be proven.
+- Do not convert vendor directories unless the user explicitly includes them.
+- Keep encoding-only commits separate from logic, formatting, and generated-file changes.
+- For Keil MDK projects, prefer UTF-8 with BOM for files containing Chinese comments.

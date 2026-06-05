@@ -1,37 +1,51 @@
 # convert-encoding.ps1
-# 功能：将指定目录的源文件从一种编码转换为另一种编码（支持 UTF-8 with BOM）
-# 用法：.\convert-encoding.ps1 [-WhatIf]
+# Convert legacy Chinese source files to UTF-8 with BOM.
 
 param(
     [string]$ProjectRoot = (Get-Location).Path,
     [string]$SourceEncoding = "GB2312",
+    [ValidateSet("UTF-8-BOM")]
     [string]$TargetEncoding = "UTF-8-BOM",
     [string[]]$IncludeDirs = @(),
     [string[]]$ExcludeFiles = @(),
-    [string[]]$ExcludeDirs = @('Objects', 'Bin'),
+    [string[]]$ExcludeDirs = @('Objects', 'Bin', 'Libraries'),
     [string[]]$FileFilter = @('*.c', '*.h'),
     [switch]$WhatIf
 )
 
-# 编码对象
-$sourceEnc = [System.Text.Encoding]::GetEncoding($SourceEncoding)
+if ("System.Text.CodePagesEncodingProvider" -as [type]) {
+    [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance)
+}
 
-# BOM 字节
+try {
+    $sourceEnc = [System.Text.Encoding]::GetEncoding(
+        $SourceEncoding,
+        [System.Text.EncoderFallback]::ExceptionFallback,
+        [System.Text.DecoderFallback]::ExceptionFallback
+    )
+} catch {
+    Write-Error "Unsupported source encoding '$SourceEncoding'. On PowerShell 7, install/use a runtime with System.Text.Encoding.CodePages support."
+    exit 2
+}
+
+$utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
 $bomBytes = [byte[]]@(0xEF, 0xBB, 0xBF)
+$rootFullPath = [System.IO.Path]::GetFullPath($ProjectRoot).TrimEnd('\', '/')
 
-# 统计
 $converted = 0
 $skipped = 0
 $errors = @()
 
-# 检测是否包含中文的函数
-function Test-ContainsChinese {
+function Test-HasUtf8Bom {
+    param([byte[]]$Bytes)
+    return $Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF
+}
+
+function Test-ContainsLegacyChineseBytes {
     param([byte[]]$Bytes)
     for ($i = 0; $i -lt $Bytes.Length - 1; $i++) {
         $b1 = $Bytes[$i]
         $b2 = $Bytes[$i + 1]
-        # GB2312 中文范围：第一个字节 0xB0-0xF7，第二个字节 0xA1-0xFE
-        # GBK 扩展范围：第一个字节 0x81-0xFE，第二个字节 0x40-0xFE
         if (($b1 -ge 0xB0 -and $b1 -le 0xF7 -and $b2 -ge 0xA1 -and $b2 -le 0xFE) -or
             ($b1 -ge 0x81 -and $b1 -le 0xFE -and $b2 -ge 0x40 -and $b2 -le 0xFE)) {
             return $true
@@ -40,72 +54,178 @@ function Test-ContainsChinese {
     return $false
 }
 
-# 检查路径是否在排除目录中
+function Test-ContainsCjkText {
+    param([string]$Text)
+    return $Text -match '[\u3400-\u9FFF\uF900-\uFAFF]'
+}
+
+function Test-IsAscii {
+    param([byte[]]$Bytes)
+    foreach ($byte in $Bytes) {
+        if ($byte -gt 0x7F) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Get-RelativePath {
+    param([string]$Path)
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $prefix = $script:rootFullPath + [System.IO.Path]::DirectorySeparatorChar
+    if ($fullPath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $fullPath.Substring($prefix.Length)
+    }
+    return $fullPath
+}
+
 function Test-InExcludeDir {
-    param([string]$Path, [string[]]$ExcludeDirs)
-    foreach ($dir in $ExcludeDirs) {
-        if ($Path -match [regex]::Escape("\\$dir\\")) {
+    param([string]$RelativePath, [string[]]$Dirs)
+    $parts = $RelativePath -split '[\\/]'
+    foreach ($dir in $Dirs) {
+        if ($parts -contains $dir) {
             return $true
         }
     }
     return $false
 }
 
-# 处理单个文件的函数
-function Convert-File {
-    param(
-        [string]$FilePath,
-        [string]$RelativePath
-    )
-    
-    if ($ExcludeFiles -contains $RelativePath) {
-        Write-Host "SKIP (excluded): $RelativePath" -ForegroundColor Yellow
-        $script:skipped++
-        return
-    }
-    
-    $bytes = [System.IO.File]::ReadAllBytes($FilePath)
-    
-    # 检查是否已有 UTF-8 BOM
-    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
-        Write-Host "SKIP (UTF-8 BOM): $RelativePath" -ForegroundColor Cyan
-        $script:skipped++
-        return
-    }
-    
-    # 检测是否包含中文
-    if (-not (Test-ContainsChinese -Bytes $bytes)) {
-        Write-Host "SKIP (ASCII): $RelativePath" -ForegroundColor Gray
-        $script:skipped++
-        return
-    }
-    
-    # 转换
-    try {
-        $text = $sourceEnc.GetString($bytes)
-        $utf8Bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
-        
-        # 合并 BOM + 内容
-        $ms = New-Object System.IO.MemoryStream
-        $ms.Write($bomBytes, 0, $bomBytes.Length)
-        $ms.Write($utf8Bytes, 0, $utf8Bytes.Length)
-        $newBytes = $ms.ToArray()
-        $ms.Dispose()
-        
-        if ($WhatIf) {
-            Write-Host "WHATIF: $RelativePath" -ForegroundColor Magenta
-        } else {
-            [System.IO.File]::WriteAllBytes($FilePath, $newBytes)
-            Write-Host "CONVERTED: $RelativePath" -ForegroundColor Green
+function Test-IsExcludedFile {
+    param([string]$RelativePath, [string[]]$Files)
+    $normalizedRelative = ($RelativePath -replace '/', '\')
+    $leafName = [System.IO.Path]::GetFileName($RelativePath)
+    foreach ($file in $Files) {
+        $normalizedFile = ($file -replace '/', '\')
+        if ($normalizedRelative.Equals($normalizedFile, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $leafName.Equals($file, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
         }
-        $script:converted++
+    }
+    return $false
+}
+
+function Get-EncodingState {
+    param([byte[]]$Bytes)
+
+    if (Test-HasUtf8Bom -Bytes $Bytes) {
+        return "Utf8Bom"
+    }
+
+    if (Test-IsAscii -Bytes $Bytes) {
+        return "Ascii"
+    }
+
+    try {
+        $utf8Text = $script:utf8Strict.GetString($Bytes)
+        if (Test-ContainsCjkText -Text $utf8Text) {
+            return "Utf8NoBomChinese"
+        }
+        return "Utf8NoBomOther"
     } catch {
-        $script:errors += "$RelativePath : $_"
-        Write-Host "ERROR: $RelativePath" -ForegroundColor Red
+        if (Test-ContainsLegacyChineseBytes -Bytes $Bytes) {
+            return "SourceChinese"
+        }
+        return "UnknownNonUtf8"
     }
 }
 
-# 主逻辑
+function Write-Utf8BomFile {
+    param([string]$FilePath, [byte[]]$Utf8Bytes)
+    $ms = New-Object System.IO.MemoryStream
+    try {
+        $ms.Write($script:bomBytes, 0, $script:bomBytes.Length)
+        $ms.Write($Utf8Bytes, 0, $Utf8Bytes.Length)
+        [System.IO.File]::WriteAllBytes($FilePath, $ms.ToArray())
+    } finally {
+        $ms.Dispose()
+    }
+}
+
+function Get-CandidateFiles {
+    $paths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+    if ($IncludeDirs.Count -gt 0) {
+        foreach ($dir in $IncludeDirs) {
+            $fullDir = Join-Path $ProjectRoot $dir
+            if (-not (Test-Path -LiteralPath $fullDir -PathType Container)) {
+                Write-Host "WARNING: Directory not found: $dir" -ForegroundColor Yellow
+                continue
+            }
+            foreach ($filter in $FileFilter) {
+                Get-ChildItem -LiteralPath $fullDir -Filter $filter -Recurse -File | ForEach-Object {
+                    [void]$paths.Add($_.FullName)
+                }
+            }
+        }
+    } else {
+        foreach ($filter in $FileFilter) {
+            Get-ChildItem -LiteralPath $ProjectRoot -Filter $filter -Recurse -File | ForEach-Object {
+                $relativePath = Get-RelativePath -Path $_.FullName
+                if (-not (Test-InExcludeDir -RelativePath $relativePath -Dirs $ExcludeDirs)) {
+                    [void]$paths.Add($_.FullName)
+                }
+            }
+        }
+    }
+
+    return $paths | Sort-Object
+}
+
+function Convert-File {
+    param([string]$FilePath)
+
+    $relativePath = Get-RelativePath -Path $FilePath
+
+    if (Test-IsExcludedFile -RelativePath $relativePath -Files $ExcludeFiles) {
+        Write-Host "SKIP (excluded): $relativePath" -ForegroundColor Yellow
+        $script:skipped++
+        return
+    }
+
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($FilePath)
+        $state = Get-EncodingState -Bytes $bytes
+
+        switch ($state) {
+            "Utf8Bom" {
+                Write-Host "SKIP (UTF-8 BOM): $relativePath" -ForegroundColor Cyan
+                $script:skipped++
+            }
+            "Ascii" {
+                Write-Host "SKIP (ASCII): $relativePath" -ForegroundColor Gray
+                $script:skipped++
+            }
+            "Utf8NoBomChinese" {
+                if ($WhatIf) {
+                    Write-Host "WHATIF (add BOM): $relativePath" -ForegroundColor Magenta
+                } else {
+                    Write-Utf8BomFile -FilePath $FilePath -Utf8Bytes $bytes
+                    Write-Host "ADDED BOM: $relativePath" -ForegroundColor Green
+                }
+                $script:converted++
+            }
+            "SourceChinese" {
+                $text = $sourceEnc.GetString($bytes)
+                $utf8Bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
+                if ($WhatIf) {
+                    Write-Host "WHATIF (convert $SourceEncoding): $relativePath" -ForegroundColor Magenta
+                } else {
+                    Write-Utf8BomFile -FilePath $FilePath -Utf8Bytes $utf8Bytes
+                    Write-Host "CONVERTED: $relativePath" -ForegroundColor Green
+                }
+                $script:converted++
+            }
+            default {
+                Write-Host "SKIP ($state): $relativePath" -ForegroundColor DarkYellow
+                $script:skipped++
+            }
+        }
+    } catch {
+        $script:errors += "$relativePath : $_"
+        Write-Host "ERROR: $relativePath" -ForegroundColor Red
+    }
+}
+
 Write-Host "=== Encoding Converter ===" -ForegroundColor White
 Write-Host "Project Root: $ProjectRoot"
 Write-Host "Source Encoding: $SourceEncoding"
@@ -116,48 +236,19 @@ Write-Host "Exclude Files: $($ExcludeFiles -join ', ')"
 Write-Host "File Filter: $($FileFilter -join ', ')"
 Write-Host ""
 
-# 获取所有文件
-$allFiles = @()
-
-# 处理根目录文件
-foreach ($filter in $FileFilter) {
-    $allFiles += Get-ChildItem -Path $ProjectRoot -Filter $filter -File
+Get-CandidateFiles | ForEach-Object {
+    Convert-File -FilePath $_
 }
 
-# 处理子目录
-if ($IncludeDirs.Count -gt 0) {
-    foreach ($dir in $IncludeDirs) {
-        $fullDir = Join-Path $ProjectRoot $dir
-        if (-not (Test-Path $fullDir)) {
-            Write-Host "WARNING: Directory not found: $dir" -ForegroundColor Yellow
-            continue
-        }
-        foreach ($filter in $FileFilter) {
-            $allFiles += Get-ChildItem -Path $fullDir -Filter $filter -Recurse -File
-        }
-    }
-} else {
-    # 如果没有指定包含目录，处理所有目录（排除排除目录）
-    foreach ($filter in $FileFilter) {
-        $allFiles += Get-ChildItem -Path $ProjectRoot -Filter $filter -Recurse -File | Where-Object {
-            -not (Test-InExcludeDir -Path $_.FullName -ExcludeDirs $ExcludeDirs)
-        }
-    }
-}
-
-# 处理文件
-foreach ($file in $allFiles) {
-    $relativePath = $file.FullName -replace [regex]::Escape("$ProjectRoot\"), ""
-    Convert-File -FilePath $file.FullName -RelativePath $relativePath
-}
-
-# 输出统计
 Write-Host "`n=== Summary ===" -ForegroundColor White
-Write-Host "Converted: $converted" -ForegroundColor Green
+Write-Host "Converted/Updated: $converted" -ForegroundColor Green
 Write-Host "Skipped: $skipped" -ForegroundColor Yellow
 Write-Host "Errors: $($errors.Count)" -ForegroundColor Red
 
 if ($errors.Count -gt 0) {
     Write-Host "`n=== Errors ===" -ForegroundColor Red
     $errors | ForEach-Object { Write-Host $_ }
+    exit 1
 }
+
+exit 0

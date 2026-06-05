@@ -1,36 +1,47 @@
 # rollback-encoding.ps1
-# 功能：回滚编码转换（使用 Git）
+# Roll back tracked source-file changes produced by an encoding conversion.
 
 param(
-    [string]$ProjectRoot = (Get-Location).Path
+    [string]$ProjectRoot = (Get-Location).Path,
+    [string[]]$FileFilter = @('*.c', '*.h'),
+    [switch]$WhatIf
 )
 
-Set-Location $ProjectRoot
-
-# 检查是否是 Git 仓库
-if (-not (Test-Path ".git")) {
+$insideWorkTree = git -C $ProjectRoot rev-parse --is-inside-work-tree 2>$null
+if ($LASTEXITCODE -ne 0 -or $insideWorkTree -ne "true") {
     Write-Host "ERROR: Not a Git repository" -ForegroundColor Red
-    return
+    exit 2
 }
 
-# 检查是否有未提交的更改
-$status = git status --porcelain
-if ($status) {
-    Write-Host "WARNING: There are uncommitted changes:" -ForegroundColor Yellow
-    $status | Select-Object -First 10 | ForEach-Object { Write-Host $_ }
-    if ($status.Count -gt 10) {
-        Write-Host "... and $($status.Count - 10) more" -ForegroundColor Gray
+$changedFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+foreach ($filter in $FileFilter) {
+    git -C $ProjectRoot diff --name-only -- $filter | ForEach-Object {
+        if ($_ -ne "") { [void]$changedFiles.Add($_) }
     }
-    Write-Host "`nPlease commit or stash changes before rollback." -ForegroundColor Yellow
-    return
+    git -C $ProjectRoot diff --cached --name-only -- $filter | ForEach-Object {
+        if ($_ -ne "") { [void]$changedFiles.Add($_) }
+    }
 }
 
-# 回滚所有 .c 和 .h 文件
-Write-Host "Rolling back .c and .h files to last commit..." -ForegroundColor Cyan
-git checkout -- "*.c" "*.h"
+if ($changedFiles.Count -eq 0) {
+    Write-Host "No tracked source-file changes to roll back." -ForegroundColor Green
+    exit 0
+}
 
+Write-Host "Files to roll back:" -ForegroundColor Cyan
+$changedFiles | Sort-Object | ForEach-Object { Write-Host "  $_" }
+
+if ($WhatIf) {
+    Write-Host "`nWHATIF: no files were changed." -ForegroundColor Magenta
+    exit 0
+}
+
+$pathsToRestore = @($changedFiles | Sort-Object)
+git -C $ProjectRoot restore --staged --worktree -- $pathsToRestore
 if ($LASTEXITCODE -eq 0) {
-    Write-Host "Successfully rolled back all .c and .h files." -ForegroundColor Green
+    Write-Host "`nSuccessfully rolled back tracked source-file changes." -ForegroundColor Green
 } else {
-    Write-Host "ERROR: Rollback failed" -ForegroundColor Red
+    Write-Host "`nERROR: Rollback failed" -ForegroundColor Red
+    exit 1
 }
