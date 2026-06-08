@@ -1,0 +1,17 @@
+# PowerShell and test output
+*.log
+*.tmp
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Build/dependency output
+bin/
+obj/
+build/
+dist/
+out/
+node_modules/

@@ -1,11 +1,11 @@
 ---
 name: encoding-converter
-description: "Convert legacy Chinese source files from GB2312/GBK-style encodings to UTF-8 with BOM. Use when Codex needs to migrate source comments, verify project encoding status, add BOM to UTF-8 Chinese files, use git-tracked-file-aware encoding scans, or roll back tracked encoding-conversion changes."
+description: "Convert source files between text encodings. Use when an agent needs to migrate source comments, verify project encoding status, add or remove BOM, convert between encodings such as UTF-8, UTF-8-BOM, GB2312, GBK, Big5, Shift-JIS, UTF-16LE, or UTF-16BE, use git-tracked-file-aware encoding scans, or roll back tracked encoding-conversion changes."
 ---
 
 # Encoding Converter
 
-Use this skill to migrate source files with Chinese comments to UTF-8 with BOM while avoiding accidental double-conversion of files that are already UTF-8. The scripts decide whether a file needs work from its encoding state, not from project-specific directory names.
+Use this skill to convert source files between text encodings while avoiding accidental double-conversion. The default workflow remains legacy Chinese source comments to UTF-8 with BOM, but explicit `-SourceEncoding` and `-TargetEncoding` parameters support broader conversions.
 
 ## Workflow
 
@@ -41,15 +41,10 @@ Use this skill to migrate source files with Chinese comments to UTF-8 with BOM w
 
 ## Script Usage
 
-Run the scripts from this skill folder, or copy `scripts/*.ps1` into the target project if that is more convenient.
-
-If the skill is installed under `$CODEX_HOME\skills\encoding-converter`, scripts are available at:
+Run the scripts from this skill folder, or copy `scripts/*.ps1` into the target project if that is more convenient. If your agent exposes a skill root path, build the script path from that root:
 
 ```powershell
-$skillScripts = "$env:CODEX_HOME\skills\encoding-converter\scripts"
-if (-not $env:CODEX_HOME) {
-    $skillScripts = "$env:USERPROFILE\.codex\skills\encoding-converter\scripts"
-}
+$skillScripts = "C:\Path\To\agent-skills\encoding-converter\scripts"
 & "$skillScripts\convert-encoding.ps1" -ProjectRoot "C:\Path\To\Project" -WhatIf
 ```
 
@@ -60,8 +55,10 @@ Defaults:
 | Parameter | Default | Notes |
 | --- | --- | --- |
 | `-ProjectRoot` | current directory | Target project root. |
-| `-SourceEncoding` | `GB2312` | Use `GBK` when the project is known to use GBK. |
-| `-TargetEncoding` | `UTF-8-BOM` | Currently the only supported target. |
+| `-SourceEncoding` | `Auto` | Auto detects BOM, ASCII, strict UTF-8, and legacy Chinese byte patterns. Use explicit encodings for reliable mutual conversion. |
+| `-LegacyEncoding` | `GB2312` | Fallback used when Auto detects legacy Chinese byte patterns. Use `GBK`, `Big5`, etc. when appropriate. |
+| `-TargetEncoding` | `UTF-8-BOM` | Supports common .NET names plus aliases such as `UTF-8`, `UTF-8-BOM`, `UTF-16LE`, and `UTF-16BE`. |
+| `-ConvertAscii` | off | Convert ASCII-only files too. By default they are skipped. |
 | `-ScanMode` | `Auto` | `Auto` uses git tracked files when available, otherwise filesystem scanning. |
 | `-IncludeDirs` | empty | Optional scan boundary. Empty means all candidate files. |
 | `-ExcludeFiles` | empty | Accepts either relative paths or leaf filenames. |
@@ -71,10 +68,11 @@ Defaults:
 
 Behavior:
 
-- Skip files that already have UTF-8 BOM.
-- Skip pure ASCII files; English-only files do not need conversion.
-- Add BOM to UTF-8 Chinese files that do not already have BOM.
-- Convert non-UTF-8 files that match legacy Chinese byte ranges with `-SourceEncoding`.
+- Skip files already matching the requested target encoding.
+- Skip pure ASCII files unless `-ConvertAscii` is used.
+- Add or remove BOM according to `-TargetEncoding`.
+- Convert files using explicit source encoding when provided.
+- In Auto mode, detect BOM, ASCII, strict UTF-8, and legacy Chinese byte patterns using `-LegacyEncoding`.
 - Skip unknown non-UTF-8 files instead of guessing.
 - Return exit code `1` only when conversion errors occur.
 
@@ -89,13 +87,12 @@ Use this after conversion and in CI-style checks.
 It reports:
 
 - effective scan mode and candidate file count.
-- UTF-8 BOM files.
-- UTF-8 Chinese files missing BOM.
-- remaining source-encoding Chinese candidates.
-- ASCII files.
-- other/unknown files.
+- target-encoding files.
+- files needing conversion.
+- ASCII files skipped by default.
+- unknown/unsupported files.
 
-It exits with code `1` when any Chinese file still needs conversion or BOM insertion.
+It exits with code `1` when any candidate file still needs conversion or has unknown encoding.
 
 ## Scan Strategy
 
@@ -107,6 +104,10 @@ Prefer `-ScanMode Auto` for open-source use:
 - Use `-ScanMode Tracked` when a git-only check should fail outside a repository.
 
 Directories are only scan boundaries. Encoding state decides whether a candidate file is converted.
+
+## Encoding Notes
+
+Prefer explicit `-SourceEncoding` for non-UTF encodings that cannot be reliably auto-detected. Auto mode is intentionally conservative; it does not pretend to distinguish every possible legacy encoding.
 
 ## rollback-encoding.ps1
 
@@ -124,4 +125,4 @@ The rollback script reverts tracked changes matching `-FileFilter` from `HEAD` u
 - Do not hand-repair already-garbled Chinese text unless the original encoding can be proven.
 - Do not convert vendored or generated files unless the user explicitly includes them.
 - Keep encoding-only commits separate from logic, formatting, and generated-file changes.
-- For Keil MDK projects, prefer UTF-8 with BOM for files containing Chinese comments.
+- For Keil MDK projects, UTF-8 with BOM is often the safest target for files containing Chinese comments.

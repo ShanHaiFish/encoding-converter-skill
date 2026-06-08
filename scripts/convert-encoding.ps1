@@ -1,11 +1,12 @@
 # convert-encoding.ps1
-# Convert legacy Chinese source files to UTF-8 with BOM.
+# Convert candidate source files between text encodings.
 
 param(
     [string]$ProjectRoot = (Get-Location).Path,
-    [string]$SourceEncoding = "GB2312",
-    [ValidateSet("UTF-8-BOM")]
+    [string]$SourceEncoding = "Auto",
+    [string]$LegacyEncoding = "GB2312",
     [string]$TargetEncoding = "UTF-8-BOM",
+    [switch]$ConvertAscii,
     [ValidateSet("Auto", "Tracked", "Filesystem")]
     [string]$ScanMode = "Auto",
     [string[]]$IncludeDirs = @(),
@@ -25,29 +26,114 @@ if ("System.Text.CodePagesEncodingProvider" -as [type]) {
     [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance)
 }
 
-try {
-    $sourceEnc = [System.Text.Encoding]::GetEncoding(
-        $SourceEncoding,
-        [System.Text.EncoderFallback]::ExceptionFallback,
-        [System.Text.DecoderFallback]::ExceptionFallback
-    )
-} catch {
-    Write-Error "Unsupported source encoding '$SourceEncoding'. On PowerShell 7, install/use a runtime with System.Text.Encoding.CodePages support."
-    exit 2
-}
-
-$utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
-$bomBytes = [byte[]]@(0xEF, 0xBB, 0xBF)
 $rootFullPath = [System.IO.Path]::GetFullPath($ProjectRoot).TrimEnd('\', '/')
-
 $converted = 0
 $skipped = 0
 $errors = @()
 $effectiveScanMode = $ScanMode
 
-function Test-HasUtf8Bom {
+function New-EncodingSpec {
+    param([string]$Name)
+
+    $normalized = $Name.Trim().ToLowerInvariant()
+    switch ($normalized) {
+        { $_ -in @('auto') } {
+            throw "'Auto' is only valid for -SourceEncoding."
+        }
+        { $_ -in @('utf-8-bom', 'utf8-bom') } {
+            $enc = New-Object System.Text.UTF8Encoding($true, $true)
+            return [pscustomobject]@{ Name = 'UTF-8-BOM'; Encoding = $enc; Preamble = [byte[]]@(0xEF, 0xBB, 0xBF) }
+        }
+        { $_ -in @('utf-8', 'utf8', 'utf-8-nobom', 'utf8-nobom', 'utf-8-no-bom', 'utf8-no-bom') } {
+            $enc = New-Object System.Text.UTF8Encoding($false, $true)
+            return [pscustomobject]@{ Name = 'UTF-8'; Encoding = $enc; Preamble = [byte[]]@() }
+        }
+        { $_ -in @('utf-16', 'utf-16le', 'unicode') } {
+            $enc = New-Object System.Text.UnicodeEncoding($false, $true, $true)
+            return [pscustomobject]@{ Name = 'UTF-16LE'; Encoding = $enc; Preamble = [byte[]]@(0xFF, 0xFE) }
+        }
+        { $_ -in @('utf-16-nobom', 'utf-16le-nobom') } {
+            $enc = New-Object System.Text.UnicodeEncoding($false, $false, $true)
+            return [pscustomobject]@{ Name = 'UTF-16LE-NOBOM'; Encoding = $enc; Preamble = [byte[]]@() }
+        }
+        { $_ -in @('utf-16be', 'bigendianunicode') } {
+            $enc = New-Object System.Text.UnicodeEncoding($true, $true, $true)
+            return [pscustomobject]@{ Name = 'UTF-16BE'; Encoding = $enc; Preamble = [byte[]]@(0xFE, 0xFF) }
+        }
+        { $_ -in @('utf-16be-nobom') } {
+            $enc = New-Object System.Text.UnicodeEncoding($true, $false, $true)
+            return [pscustomobject]@{ Name = 'UTF-16BE-NOBOM'; Encoding = $enc; Preamble = [byte[]]@() }
+        }
+        default {
+            try {
+                $enc = [System.Text.Encoding]::GetEncoding(
+                    $Name,
+                    [System.Text.EncoderFallback]::ExceptionFallback,
+                    [System.Text.DecoderFallback]::ExceptionFallback
+                )
+                return [pscustomobject]@{ Name = $enc.WebName; Encoding = $enc; Preamble = [byte[]]@() }
+            } catch {
+                throw "Unsupported encoding '$Name'. Use a .NET encoding name such as GB2312, GBK, Big5, Shift-JIS, UTF-8, UTF-8-BOM, UTF-16LE, or UTF-16BE."
+            }
+        }
+    }
+}
+
+try {
+    $targetSpec = New-EncodingSpec -Name $TargetEncoding
+    if ($SourceEncoding -ne "Auto") {
+        $explicitSourceSpec = New-EncodingSpec -Name $SourceEncoding
+    } else {
+        $explicitSourceSpec = $null
+    }
+    $legacySpec = New-EncodingSpec -Name $LegacyEncoding
+} catch {
+    Write-Error $_
+    exit 2
+}
+
+$knownBomSpecs = @(
+    [pscustomobject]@{ Spec = (New-EncodingSpec -Name 'UTF-32'); Preamble = [byte[]]@(0xFF, 0xFE, 0x00, 0x00) },
+    [pscustomobject]@{ Spec = (New-EncodingSpec -Name 'UTF-32BE'); Preamble = [byte[]]@(0x00, 0x00, 0xFE, 0xFF) },
+    [pscustomobject]@{ Spec = (New-EncodingSpec -Name 'UTF-8-BOM'); Preamble = [byte[]]@(0xEF, 0xBB, 0xBF) },
+    [pscustomobject]@{ Spec = (New-EncodingSpec -Name 'UTF-16LE'); Preamble = [byte[]]@(0xFF, 0xFE) },
+    [pscustomobject]@{ Spec = (New-EncodingSpec -Name 'UTF-16BE'); Preamble = [byte[]]@(0xFE, 0xFF) }
+)
+
+function Test-ByteArrayStartsWith {
+    param([byte[]]$Bytes, [byte[]]$Prefix)
+    if ($Prefix.Length -eq 0 -or $Bytes.Length -lt $Prefix.Length) {
+        return $false
+    }
+    for ($i = 0; $i -lt $Prefix.Length; $i++) {
+        if ($Bytes[$i] -ne $Prefix[$i]) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Test-ByteArrayEqual {
+    param([byte[]]$Left, [byte[]]$Right)
+    if ($Left.Length -ne $Right.Length) {
+        return $false
+    }
+    for ($i = 0; $i -lt $Left.Length; $i++) {
+        if ($Left[$i] -ne $Right[$i]) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Test-IsAscii {
     param([byte[]]$Bytes)
-    return $Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF
+    foreach ($byte in $Bytes) {
+        if ($byte -gt 0x7F) {
+            return $false
+        }
+    }
+    return $true
 }
 
 function Test-ContainsLegacyChineseBytes {
@@ -63,19 +149,96 @@ function Test-ContainsLegacyChineseBytes {
     return $false
 }
 
-function Test-ContainsCjkText {
-    param([string]$Text)
-    return $Text -match '[\u3400-\u9FFF\uF900-\uFAFF]'
-}
-
-function Test-IsAscii {
+function Find-BomEncoding {
     param([byte[]]$Bytes)
-    foreach ($byte in $Bytes) {
-        if ($byte -gt 0x7F) {
-            return $false
+    foreach ($entry in $knownBomSpecs) {
+        if (Test-ByteArrayStartsWith -Bytes $Bytes -Prefix $entry.Preamble) {
+            return [pscustomobject]@{ Spec = $entry.Spec; PreambleLength = $entry.Preamble.Length }
         }
     }
-    return $true
+    return $null
+}
+
+function Decode-Bytes {
+    param(
+        [byte[]]$Bytes,
+        $Spec,
+        [int]$PreambleLength = 0
+    )
+    return $Spec.Encoding.GetString($Bytes, $PreambleLength, $Bytes.Length - $PreambleLength)
+}
+
+function Encode-Text {
+    param([string]$Text, $Spec)
+    $payload = $Spec.Encoding.GetBytes($Text)
+    if ($Spec.Preamble.Length -eq 0) {
+        return $payload
+    }
+    $result = New-Object byte[] ($Spec.Preamble.Length + $payload.Length)
+    [Array]::Copy($Spec.Preamble, 0, $result, 0, $Spec.Preamble.Length)
+    [Array]::Copy($payload, 0, $result, $Spec.Preamble.Length, $payload.Length)
+    return $result
+}
+
+function Test-BytesMatchEncodingSpec {
+    param([byte[]]$Bytes, $Spec)
+
+    if ($Spec.Preamble.Length -gt 0) {
+        if (-not (Test-ByteArrayStartsWith -Bytes $Bytes -Prefix $Spec.Preamble)) {
+            return $false
+        }
+        $offset = $Spec.Preamble.Length
+    } else {
+        if ($null -ne (Find-BomEncoding -Bytes $Bytes)) {
+            return $false
+        }
+        $offset = 0
+    }
+
+    try {
+        $text = Decode-Bytes -Bytes $Bytes -Spec $Spec -PreambleLength $offset
+        $encoded = Encode-Text -Text $text -Spec $Spec
+        return Test-ByteArrayEqual -Left $Bytes -Right $encoded
+    } catch {
+        return $false
+    }
+}
+
+function Test-SameEncodingSpec {
+    param($Left, $Right)
+    if ($null -eq $Left -or $null -eq $Right) {
+        return $false
+    }
+    return $Left.Name.Equals($Right.Name, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $Left.Encoding.WebName.Equals($Right.Encoding.WebName, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-SourceInfo {
+    param([byte[]]$Bytes)
+
+    $bom = Find-BomEncoding -Bytes $Bytes
+    if ($null -ne $bom) {
+        return [pscustomobject]@{ State = "Detected $($bom.Spec.Name)"; Spec = $bom.Spec; PreambleLength = $bom.PreambleLength }
+    }
+
+    if (Test-IsAscii -Bytes $Bytes) {
+        return [pscustomobject]@{ State = "ASCII"; Spec = (New-EncodingSpec -Name 'us-ascii'); PreambleLength = 0 }
+    }
+
+    if ($null -ne $explicitSourceSpec) {
+        return [pscustomobject]@{ State = "Explicit $($explicitSourceSpec.Name)"; Spec = $explicitSourceSpec; PreambleLength = 0 }
+    }
+
+    $utf8Spec = New-EncodingSpec -Name 'UTF-8'
+    try {
+        [void](Decode-Bytes -Bytes $Bytes -Spec $utf8Spec)
+        return [pscustomobject]@{ State = "Detected UTF-8"; Spec = $utf8Spec; PreambleLength = 0 }
+    } catch {
+        if (Test-ContainsLegacyChineseBytes -Bytes $Bytes) {
+            return [pscustomobject]@{ State = "Detected legacy $($legacySpec.Name)"; Spec = $legacySpec; PreambleLength = 0 }
+        }
+        return [pscustomobject]@{ State = "Unknown"; Spec = $null; PreambleLength = 0 }
+    }
 }
 
 function Test-IsGitWorkTree {
@@ -146,43 +309,6 @@ function Test-IsExcludedFile {
         }
     }
     return $false
-}
-
-function Get-EncodingState {
-    param([byte[]]$Bytes)
-
-    if (Test-HasUtf8Bom -Bytes $Bytes) {
-        return "Utf8Bom"
-    }
-
-    if (Test-IsAscii -Bytes $Bytes) {
-        return "Ascii"
-    }
-
-    try {
-        $utf8Text = $script:utf8Strict.GetString($Bytes)
-        if (Test-ContainsCjkText -Text $utf8Text) {
-            return "Utf8NoBomChinese"
-        }
-        return "Utf8NoBomOther"
-    } catch {
-        if (Test-ContainsLegacyChineseBytes -Bytes $Bytes) {
-            return "SourceChinese"
-        }
-        return "UnknownNonUtf8"
-    }
-}
-
-function Write-Utf8BomFile {
-    param([string]$FilePath, [byte[]]$Utf8Bytes)
-    $ms = New-Object System.IO.MemoryStream
-    try {
-        $ms.Write($script:bomBytes, 0, $script:bomBytes.Length)
-        $ms.Write($Utf8Bytes, 0, $Utf8Bytes.Length)
-        [System.IO.File]::WriteAllBytes($FilePath, $ms.ToArray())
-    } finally {
-        $ms.Dispose()
-    }
 }
 
 function Add-CandidatePath {
@@ -275,42 +401,37 @@ function Convert-File {
 
     try {
         $bytes = [System.IO.File]::ReadAllBytes($FilePath)
-        $state = Get-EncodingState -Bytes $bytes
 
-        switch ($state) {
-            "Utf8Bom" {
-                Write-Host "SKIP (UTF-8 BOM): $relativePath" -ForegroundColor Cyan
-                $script:skipped++
-            }
-            "Ascii" {
-                Write-Host "SKIP (ASCII): $relativePath" -ForegroundColor Gray
-                $script:skipped++
-            }
-            "Utf8NoBomChinese" {
-                if ($WhatIf) {
-                    Write-Host "WHATIF (add BOM): $relativePath" -ForegroundColor Magenta
-                } else {
-                    Write-Utf8BomFile -FilePath $FilePath -Utf8Bytes $bytes
-                    Write-Host "ADDED BOM: $relativePath" -ForegroundColor Green
-                }
-                $script:converted++
-            }
-            "SourceChinese" {
-                $text = $sourceEnc.GetString($bytes)
-                $utf8Bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
-                if ($WhatIf) {
-                    Write-Host "WHATIF (convert $SourceEncoding): $relativePath" -ForegroundColor Magenta
-                } else {
-                    Write-Utf8BomFile -FilePath $FilePath -Utf8Bytes $utf8Bytes
-                    Write-Host "CONVERTED: $relativePath" -ForegroundColor Green
-                }
-                $script:converted++
-            }
-            default {
-                Write-Host "SKIP ($state): $relativePath" -ForegroundColor DarkYellow
-                $script:skipped++
-            }
+        if ((Test-IsAscii -Bytes $bytes) -and -not $ConvertAscii) {
+            Write-Host "SKIP (ASCII): $relativePath" -ForegroundColor Gray
+            $script:skipped++
+            return
         }
+
+        $sourceInfo = Get-SourceInfo -Bytes $bytes
+        if ($sourceInfo.State -eq "Unknown") {
+            Write-Host "SKIP (unknown source encoding): $relativePath" -ForegroundColor DarkYellow
+            $script:skipped++
+            return
+        }
+
+        if ((Test-SameEncodingSpec -Left $sourceInfo.Spec -Right $targetSpec) -and
+            (Test-BytesMatchEncodingSpec -Bytes $bytes -Spec $targetSpec)) {
+            Write-Host "SKIP (target $($targetSpec.Name)): $relativePath" -ForegroundColor Cyan
+            $script:skipped++
+            return
+        }
+
+        $text = Decode-Bytes -Bytes $bytes -Spec $sourceInfo.Spec -PreambleLength $sourceInfo.PreambleLength
+        $newBytes = Encode-Text -Text $text -Spec $targetSpec
+
+        if ($WhatIf) {
+            Write-Host "WHATIF ($($sourceInfo.Spec.Name) -> $($targetSpec.Name)): $relativePath" -ForegroundColor Magenta
+        } else {
+            [System.IO.File]::WriteAllBytes($FilePath, $newBytes)
+            Write-Host "CONVERTED ($($sourceInfo.Spec.Name) -> $($targetSpec.Name)): $relativePath" -ForegroundColor Green
+        }
+        $script:converted++
     } catch {
         $script:errors += "$relativePath : $_"
         Write-Host "ERROR: $relativePath" -ForegroundColor Red
@@ -322,7 +443,9 @@ $candidateFiles = @(Get-CandidateFiles)
 Write-Host "=== Encoding Converter ===" -ForegroundColor White
 Write-Host "Project Root: $ProjectRoot"
 Write-Host "Source Encoding: $SourceEncoding"
-Write-Host "Target Encoding: $TargetEncoding"
+Write-Host "Legacy Encoding: $LegacyEncoding"
+Write-Host "Target Encoding: $($targetSpec.Name)"
+Write-Host "Convert ASCII: $ConvertAscii"
 Write-Host "Scan Mode: $effectiveScanMode"
 Write-Host "Include Dirs: $($IncludeDirs -join ', ')"
 Write-Host "Exclude Dirs: $($ExcludeDirs -join ', ')"
