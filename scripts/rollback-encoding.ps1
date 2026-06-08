@@ -7,7 +7,14 @@ param(
     [switch]$WhatIf
 )
 
-$insideWorkTree = git -C $ProjectRoot rev-parse --is-inside-work-tree 2>$null
+$previousErrorActionPreference = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    $insideWorkTree = git -C $ProjectRoot rev-parse --is-inside-work-tree 2>$null
+} finally {
+    $ErrorActionPreference = $previousErrorActionPreference
+}
+
 if ($LASTEXITCODE -ne 0 -or $insideWorkTree -ne "true") {
     Write-Host "ERROR: Not a Git repository" -ForegroundColor Red
     exit 2

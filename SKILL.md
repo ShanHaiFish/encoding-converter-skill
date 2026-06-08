@@ -1,6 +1,6 @@
 ---
 name: encoding-converter
-description: "Convert source files between text encodings. Use when an agent needs to migrate source comments, verify project encoding status, add or remove BOM, convert between encodings such as UTF-8, UTF-8-BOM, GB2312, GBK, Big5, Shift-JIS, UTF-16LE, or UTF-16BE, use git-tracked-file-aware encoding scans, or roll back tracked encoding-conversion changes."
+description: "Convert source files between text encodings. Use when an agent needs to migrate source comments, verify project encoding status, add or remove BOM, convert between encodings such as UTF-8, UTF-8-BOM, GB2312, GBK, Big5, Shift-JIS, UTF-16LE, or UTF-16BE, use git-tracked-file-aware encoding scans, prepare embedded firmware or Keil MDK source files for Chinese comment readability, or roll back tracked encoding-conversion changes."
 ---
 
 # Encoding Converter
@@ -39,6 +39,22 @@ Use this skill to convert source files between text encodings while avoiding acc
 
 7. Commit the encoding migration separately from semantic code changes.
 
+## Embedded Firmware / Keil Workflow
+
+For MCU firmware projects, keep the first pass narrow and build-verified:
+
+```powershell
+.\scripts\convert-encoding.ps1 `
+    -ProjectRoot "C:\Path\To\Firmware" `
+    -FirmwareSafe `
+    -WhatIf
+```
+
+- Use `-FirmwareSafe` for an initial pass when third-party or vendor trees should remain byte-identical. It adds common embedded vendor directories such as `Libraries`, `CMSIS`, `Middlewares`, `SEGGER`, and `FreeModbus` to `-ExcludeDirs`.
+- Prefer `-IncludeDirs` for known application-owned folders such as `src`, `User`, `FOC`, `App`, or `Core/Src`.
+- Do not include Keil project files such as `.uvprojx` or `.uvoptx` unless the user explicitly asks for project-file text conversion.
+- After conversion, run the real firmware build. For Keil MDK, inspect the build log for `0 Error(s)` instead of trusting only the process exit code.
+
 ## Script Usage
 
 Run the scripts from this skill folder, or copy `scripts/*.ps1` into the target project if that is more convenient. If your agent exposes a skill root path, build the script path from that root:
@@ -64,6 +80,7 @@ Defaults:
 | `-ExcludeFiles` | empty | Accepts either relative paths or leaf filenames. |
 | `-ExcludeDirs` | generic VCS/dependency/build dirs | Avoid `.git`, `node_modules`, build output, and common binary output dirs. |
 | `-FileFilter` | common C/C++/assembly source extensions | Add docs such as `*.md` or `*.txt` only when explicitly needed. |
+| `-FirmwareSafe` | off | Add common embedded vendor directories to `-ExcludeDirs`. |
 | `-WhatIf` | off | Preview only; no writes. |
 
 Behavior:
@@ -123,6 +140,6 @@ The rollback script reverts tracked changes matching `-FileFilter` from `HEAD` u
 ## Safety Rules
 
 - Do not hand-repair already-garbled Chinese text unless the original encoding can be proven.
-- Do not convert vendored or generated files unless the user explicitly includes them.
+- Decide the firmware vendor boundary before conversion; use `-FirmwareSafe`, `-IncludeDirs`, or explicit `-ExcludeDirs` when third-party code should stay byte-identical.
 - Keep encoding-only commits separate from logic, formatting, and generated-file changes.
 - For Keil MDK projects, UTF-8 with BOM is often the safest target for files containing Chinese comments.

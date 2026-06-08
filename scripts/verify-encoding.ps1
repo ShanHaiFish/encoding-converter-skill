@@ -17,7 +17,8 @@ param(
         'bin', 'obj', 'Objects', 'Bin',
         'Debug', 'Release'
     ),
-    [string[]]$FileFilter = @('*.c', '*.h', '*.cpp', '*.hpp', '*.cc', '*.cxx', '*.hh', '*.hxx', '*.s', '*.S', '*.asm', '*.inc')
+    [string[]]$FileFilter = @('*.c', '*.h', '*.cpp', '*.hpp', '*.cc', '*.cxx', '*.hh', '*.hxx', '*.s', '*.S', '*.asm', '*.inc'),
+    [switch]$FirmwareSafe
 )
 
 if ("System.Text.CodePagesEncodingProvider" -as [type]) {
@@ -31,6 +32,15 @@ $targetFiles = @()
 $needsConversionFiles = @()
 $asciiFiles = @()
 $unknownFiles = @()
+
+if ($FirmwareSafe) {
+    $firmwareVendorDirs = @(
+        'Libraries', 'CMSIS', 'Middlewares',
+        'Vendor', 'vendor', 'third_party', 'ThirdParty',
+        'SEGGER', 'FreeModbus'
+    )
+    $ExcludeDirs = @($ExcludeDirs + $firmwareVendorDirs) | Select-Object -Unique
+}
 
 function New-EncodingSpec {
     param([string]$Name)
@@ -242,8 +252,14 @@ function Get-SourceInfo {
 }
 
 function Test-IsGitWorkTree {
-    $insideWorkTree = git -C $ProjectRoot rev-parse --is-inside-work-tree 2>$null
-    return $LASTEXITCODE -eq 0 -and $insideWorkTree -eq "true"
+    $previousErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $insideWorkTree = git -C $ProjectRoot rev-parse --is-inside-work-tree 2>$null
+        return $LASTEXITCODE -eq 0 -and $insideWorkTree -eq "true"
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
 }
 
 function Get-RelativePath {
@@ -406,6 +422,7 @@ Write-Host "Source Encoding: $SourceEncoding"
 Write-Host "Legacy Encoding: $LegacyEncoding"
 Write-Host "Target Encoding: $($targetSpec.Name)"
 Write-Host "Convert ASCII: $ConvertAscii"
+Write-Host "Firmware Safe: $FirmwareSafe"
 Write-Host "Scan Mode: $effectiveScanMode"
 Write-Host "Candidate Files: $($candidateFiles.Count)"
 Write-Host "Target Encoding Files: $($targetFiles.Count)" -ForegroundColor Green

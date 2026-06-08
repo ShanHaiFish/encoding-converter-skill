@@ -14,6 +14,7 @@ The repository is designed for any AI coding agent or automation runner that can
 - Skips files already matching the requested target encoding.
 - Uses git tracked files by default when the target project is a git worktree.
 - Falls back to filesystem scanning outside git.
+- Provides a `-FirmwareSafe` scan option for embedded projects that should leave common vendor trees untouched.
 - Provides verification and git-based rollback scripts.
 
 ## Repository Layout
@@ -74,6 +75,15 @@ Remove UTF-8 BOM:
     -TargetEncoding "UTF-8"
 ```
 
+Preview an embedded firmware conversion while excluding common vendor trees:
+
+```powershell
+.\scripts\convert-encoding.ps1 `
+    -ProjectRoot "C:\Path\To\Firmware" `
+    -FirmwareSafe `
+    -WhatIf
+```
+
 Verify against a target encoding:
 
 ```powershell
@@ -107,6 +117,18 @@ The default `-FileFilter` targets common source files:
 
 Documentation files such as `*.md` and `*.txt` are not included by default. Add them explicitly only when that is intended.
 
+Keil project files such as `*.uvprojx` and `*.uvoptx` are also not included by default. Keep project-file conversion explicit because those files can carry IDE-specific generated state.
+
+## Embedded Firmware Notes
+
+For Keil MDK or similar MCU firmware repositories:
+
+- Run `-WhatIf` first and inspect the candidate list before writing files.
+- Use `-FirmwareSafe` when `Libraries`, `CMSIS`, `Middlewares`, `SEGGER`, `FreeModbus`, or similar vendor directories should remain byte-identical.
+- Prefer `-IncludeDirs` for application-owned directories when the project has a mixed vendor/application tree.
+- Run the real firmware build after conversion and inspect the build log for errors.
+- Keep encoding-only changes in a separate commit from firmware behavior changes.
+
 ## Safety Notes
 
 - Commit or otherwise back up the target project before conversion.
@@ -123,7 +145,7 @@ Run the smoke test locally:
 .\tests\test-smoke.ps1
 ```
 
-The smoke test covers GB2312 conversion, UTF-8-without-BOM BOM insertion, ASCII skip behavior, git-tracked Auto scanning, filesystem scanning, excluded build directories, rollback, UTF-8 BOM removal, and UTF-8 to GBK conversion.
+The smoke test covers GB2312 conversion, UTF-8-without-BOM BOM insertion, ASCII skip behavior, git-tracked Auto scanning, filesystem scanning, excluded build directories, firmware-safe vendor exclusion, Keil project-file filtering, rollback, UTF-8 BOM removal, and UTF-8 to GBK conversion.
 
 ## License
 

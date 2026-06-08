@@ -1,7 +1,7 @@
 interface:
   display_name: "Encoding Converter"
-  short_description: "Convert source files between encodings"
-  default_prompt: "Use $encoding-converter to preview and convert this project's source files between text encodings."
+  short_description: "Convert source and firmware files between encodings"
+  default_prompt: "Use $encoding-converter to preview and convert this project's source files between text encodings, using firmware-safe scanning for embedded projects when appropriate."
 
 policy:
   allow_implicit_invocation: true
