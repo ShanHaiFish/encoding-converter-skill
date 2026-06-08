@@ -1,0 +1,17 @@
+name: Smoke
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run PowerShell smoke tests
+        shell: pwsh
+        run: ./tests/test-smoke.ps1
